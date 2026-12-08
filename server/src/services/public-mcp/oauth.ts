@@ -94,6 +94,13 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
   // Agent connections are paired once and must renew past the 15-minute access
   // token, so an omitted scope means agent access with a refresh token.
   const defaultScope = museAgentConnection ? MUSE_OAUTH_SCOPES.join(" ") : dotAgentConnection ? DOT_RUNNER_MCP_SCOPES.join(" ") : requiredScope;
+  // Dot pairing is operator-approved and exists to run unattended agent work, so
+  // it always renews. Some clients (ChatGPT connectors) request only
+  // `paperclip:agent`; without this they get a 15-minute token and no refresh.
+  const requestScopes = (scope: string) => {
+    const scopes = [...new Set(scope.split(/\s+/).filter(Boolean))];
+    return dotAgentConnection && scopes.includes(requiredScope) && !scopes.includes("offline_access") ? [...scopes, "offline_access"] : scopes;
+  };
   const issuer = museAgentConnection ? config.origin + MUSE_OAUTH_PATH : dotAgentConnection ? config.origin + DOT_RUNNER_MCP_PATH + "/oauth" : config.origin;
   function withResource(input: unknown) {
     return museAgentConnection && input && typeof input === "object" && !Array.isArray(input) && !("resource" in input)
@@ -438,7 +445,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       await assertEnabled();
       const p = z.object({ client_id: z.string().min(1).max(2048), resource: z.literal(config.resource), scope: z.string().max(200).default(defaultScope), company_id: z.uuid().optional() }).safeParse(input);
       if (!p.success) throw new McpOAuthError("invalid_request", "Supply a registered client and the exact Paperclip resource.");
-      const scopes = [...new Set(p.data.scope.split(/\s+/).filter(Boolean))];
+      const scopes = requestScopes(p.data.scope);
       if (!scopes.includes(requiredScope) || scopes.some(s => !(scopesSupported as readonly string[]).includes(s))) throw new McpOAuthError("invalid_scope", "Unsupported Paperclip scope.");
       const client = await resolveClient(p.data.client_id, source);
       if (!client?.grantTypes.includes(DEVICE_GRANT)) throw new McpOAuthError("unauthorized_client", "Register a device authorization client.");
@@ -511,7 +518,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       if (!parsed.success) throw new McpOAuthError("invalid_request", "A registered client, exact redirect URI, resource, and S256 PKCE challenge are required.");
       const p = parsed.data;
       if (p.resource !== config.resource) throw new McpOAuthError("invalid_target", "Resource does not match this Paperclip MCP endpoint.");
-      const scopes = [...new Set(p.scope.split(/\s+/).filter(Boolean))];
+      const scopes = requestScopes(p.scope);
       if (!scopes.includes(requiredScope) || (museAgentConnection && !scopes.includes("offline_access")) || scopes.some((s) => !(scopesSupported as readonly string[]).includes(s))) {
         throw new McpOAuthError("invalid_scope", "Unsupported Paperclip scope.");
       }
@@ -705,8 +712,11 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
           // Access tokens still expire, refresh still rotates, and replay still revokes.
           if (token.expiresAt ? token.expiresAt <= new Date() : !dotAgentConnection || grant.purpose !== "agent") return null;
           await actorForGrant(grant, tx as unknown as Db);
-          if (input.scope !== undefined && input.scope !== grant.scopes.join(" ")) {
-            throw new McpOAuthError("invalid_scope", "Refresh cannot change the consented scopes; reconnect instead.");
+          // RFC 6749 section 6: a refresh may repeat or narrow the consented scope, never widen it.
+          // The rotated tokens keep the consented scope, so dropping offline_access cannot end renewal.
+          if (input.scope !== undefined && (typeof input.scope !== "string"
+            || input.scope.split(/\s+/).filter(Boolean).some(s => !grant.scopes.includes(s)))) {
+            throw new McpOAuthError("invalid_scope", "Refresh cannot widen the consented scopes; reconnect instead.");
           }
           await tx.update(mcpOauthTokens).set({ usedAt: new Date() }).where(eq(mcpOauthTokens.id, token.id));
           return issueTokens(tx as unknown as Db, grant);

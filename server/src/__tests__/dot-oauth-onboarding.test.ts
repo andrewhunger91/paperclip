@@ -107,6 +107,40 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
       expect(await dotRunnerBroker(db).bindingForAgent(f.company.id, f.agent.id)).toBeNull();
     } finally { vi.useRealTimers(); }
   });
+  it("issues and renews a refresh token when the client requests only paperclip:agent", async () => {
+    const f = await fixture();
+    // ChatGPT connectors may ask for the agent scope alone. The grant must still renew.
+    const id = await f.begin({ scope: "paperclip:agent" });
+    const consent = await f.oauth.consentDotPairing(id, f.pairing.pairingCode);
+    const tokens = await f.oauth.token({ grant_type: "authorization_code", client_id: f.client.client_id, redirect_uri: callback,
+      resource: config.resource, code: new URL(consent.redirectUrl).searchParams.get("code"), code_verifier: f.verifier });
+    expect(tokens.refresh_token).toMatch(/^pcmcp_rt_/);
+    expect(tokens.scope).toBe("paperclip:agent offline_access");
+    expect((await f.oauth.authenticate(tokens.access_token)).grant.scopes).toEqual(["paperclip:agent", "offline_access"]);
+    const base = { grant_type: "refresh_token", client_id: f.client.client_id, resource: config.resource };
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(Date.now() + 16 * 60_000));
+      await expect(f.oauth.authenticate(tokens.access_token)).rejects.toThrow();
+      // Repeating the originally requested, narrower scope on refresh is allowed and keeps renewal.
+      const next = await f.oauth.token({ ...base, refresh_token: tokens.refresh_token, scope: "paperclip:agent" });
+      expect(next.refresh_token).toMatch(/^pcmcp_rt_/);
+      expect(next.scope).toBe("paperclip:agent offline_access");
+      expect((await f.oauth.authenticate(next.access_token)).actor).toMatchObject({ type: "agent", agentId: f.agent.id });
+      // The full consented scope is allowed as well.
+      const third = await f.oauth.token({ ...base, refresh_token: next.refresh_token, scope: "paperclip:agent offline_access" });
+      expect(third.refresh_token).toMatch(/^pcmcp_rt_/);
+      // Widening is refused without spending the refresh token.
+      await expect(f.oauth.token({ ...base, refresh_token: third.refresh_token, scope: "paperclip:agent paperclip:write" })).rejects.toThrow("widen");
+      const fourth = await f.oauth.token({ ...base, refresh_token: third.refresh_token });
+      expect((await f.oauth.authenticate(fourth.access_token)).actor).toMatchObject({ type: "agent", agentId: f.agent.id });
+    } finally { vi.useRealTimers(); }
+  });
+  it("adds offline_access to an agent-only device authorization", async () => {
+    const f = await fixture();
+    const device = await f.oauth.deviceAuthorize({ client_id: f.client.client_id, resource: config.resource, scope: "paperclip:agent" }, randomUUID());
+    expect((await f.oauth.describeDevice(device.user_code, { type: "none" })).offlineAccess).toBe(true);
+  });
   it("upgrades valid Dot refresh tokens without reviving expired, used or revoked credentials", async () => {
     const f = await fixture();
     const tokens = await connect(f);
@@ -190,11 +224,11 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     const preview = await request(app).post(path + "/preview").set("Origin", config.origin).send({ pairingCode: f.pairing.pairingCode });
     expect(preview.status).toBe(200);
     expect(preview.body.accessDuration).toBe("Ongoing until revoked. This connection does not expire from inactivity.");
-    // An explicit agent-only request gets no refresh token, so the preview must not promise ongoing access.
-    const shortLived = await f.begin({ scope: "paperclip:agent" });
-    const shortPreview = await request(app).post(`/api/${prefix}/requests/${shortLived}/dot-pairing/preview`).set("Origin", config.origin).send({ pairingCode: f.pairing.pairingCode });
-    expect(shortPreview.status).toBe(200);
-    expect(shortPreview.body.accessDuration).toBe("15 minutes. This client did not ask for ongoing access, so Paperclip cannot renew it. Reconnect it from the Dot setup prompt.");
+    // Dot pairing always renews, so an agent-only request is still promised ongoing access.
+    const agentOnly = await f.begin({ scope: "paperclip:agent" });
+    const agentOnlyPreview = await request(app).post(`/api/${prefix}/requests/${agentOnly}/dot-pairing/preview`).set("Origin", config.origin).send({ pairingCode: f.pairing.pairingCode });
+    expect(agentOnlyPreview.status).toBe(200);
+    expect(agentOnlyPreview.body.accessDuration).toBe("Ongoing until revoked. This connection does not expire from inactivity.");
     expect(preview.body).toMatchObject({ company: { id: f.company.id, name: f.company.name }, agent: { id: f.agent.id, name: f.agent.name } });
     expect(JSON.stringify(preview.body)).not.toContain(f.pairing.pairingCode);
     expect(await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.userId, f.userId))).toHaveLength(0);
